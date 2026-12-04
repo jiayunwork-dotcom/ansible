@@ -1,0 +1,12 @@
+minor_changes:
+  - >-
+    ansible-vault - added a crash-safe batch rekey mode:
+    ``ansible-vault rekey --batch-dir DIR A B ...`` rekeys the named regular
+    files inside DIR as one transactional batch using the existing vault
+    password and vault id options.  The new ``ansible-vault rekey-recover DIR``
+    command and the ``VaultEditor.rekey_batch()`` / ``VaultEditor.recover_rekey()``
+    library APIs recover an interrupted batch without a password, restoring the
+    whole batch to the verbatim old ciphertext or finalizing a fully replaced
+    batch with the new ciphertext.  While a batch is unfinished,
+    ``ansible-vault view`` refuses to print plaintext for batch members and
+    exits non-zero.

@@ -294,6 +294,50 @@ echo "rc was $WRONG_RC (2 is expected)"
 
 ansible-vault view "$@" --vault-password-file "${NEW_VAULT_PASSWORD}" "${TEST_FILE}"
 
+# --- crash-safe batch rekey: ansible-vault rekey --batch-dir DIR A B ... ---
+# Uses the repository AES256 format 1.1 and 1.2 fixtures (password: vault-password).
+BATCH_DIR="${MYTMPDIR}/batch-rekey"
+BATCH_NEW_VAULT_PASSWORD="${MYTMPDIR}/batch-new-vault-password"
+mkdir "${BATCH_DIR}"
+cp format_1_1_AES256.yml format_1_2_AES256.yml "${BATCH_DIR}/"
+echo "batch-new-password" > "${BATCH_NEW_VAULT_PASSWORD}"
+
+# Batch rekey both fixtures in one directory; the positional args are bare names
+# inside --batch-dir and the usual old/new vault password options are reused.
+ansible-vault rekey "$@" \
+    --batch-dir "${BATCH_DIR}" \
+    --vault-password-file vault-password \
+    --new-vault-password-file "${BATCH_NEW_VAULT_PASSWORD}" \
+    format_1_1_AES256.yml format_1_2_AES256.yml
+
+# Both files must now decrypt with the NEW password and contain the original plaintext.
+ansible-vault view "$@" --vault-password-file "${BATCH_NEW_VAULT_PASSWORD}" \
+    "${BATCH_DIR}/format_1_1_AES256.yml" | grep -q '^foobar$'
+ansible-vault view "$@" --vault-password-file "${BATCH_NEW_VAULT_PASSWORD}" \
+    "${BATCH_DIR}/format_1_2_AES256.yml" | grep -q '^foobar$'
+
+# The batch completed and cleaned up its work directory.
+[ ! -e "${BATCH_DIR}/.ansible-vault-rekey-batch" ]
+
+# Recovery with no pending batch is successful and leaves the files untouched.
+ansible-vault rekey-recover "$@" "${BATCH_DIR}"
+ansible-vault view "$@" --vault-password-file "${BATCH_NEW_VAULT_PASSWORD}" \
+    "${BATCH_DIR}/format_1_1_AES256.yml" | grep -q '^foobar$'
+
+# --batch-dir requires at least one file name (non-zero exit).
+ansible-vault rekey "$@" --batch-dir "${BATCH_DIR}" \
+    --vault-password-file vault-password \
+    --new-vault-password-file "${BATCH_NEW_VAULT_PASSWORD}" && :
+WRONG_RC=$?
+echo "rc was $WRONG_RC (non-zero is expected for an empty batch name list)"
+[ $WRONG_RC -ne 0 ]
+
+# rekey-recover on a missing directory fails non-zero.
+ansible-vault rekey-recover "$@" "${MYTMPDIR}/does-not-exist" && :
+WRONG_RC=$?
+echo "rc was $WRONG_RC (non-zero is expected for a missing batch directory)"
+[ $WRONG_RC -ne 0 ]
+
 # view file with unicode in filename
 ansible-vault view "$@" --vault-password-file vault-password vault-café.yml
 

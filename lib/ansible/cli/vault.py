@@ -122,20 +122,43 @@ class VaultCLI(CLI):
                                      help="new vault password file for rekey", type=opt_help.unfrack_path())
         rekey_new_group.add_argument('--new-vault-id', default=None, dest='new_vault_id', type=str,
                                      help='the new vault identity to use for rekey')
+        rekey_parser.add_argument('--batch-dir', default=None, dest='batch_dir',
+                                  type=opt_help.unfrack_path(),
+                                  help='directory containing the named files for a crash-recoverable '
+                                       'batch rekey; the positional arguments are file names inside this '
+                                       'directory (not paths)')
         rekey_parser.add_argument('args', help='Filename', metavar='file_name', nargs='*')
+
+        recover_parser = subparsers.add_parser(
+            'rekey-recover',
+            help='Recover an interrupted --batch-dir rekey (no vault password required)',
+            parents=[common],
+        )
+        recover_parser.set_defaults(func=self.execute_rekey_recover)
+        recover_parser.add_argument('directory', metavar='DIR',
+                                    help='the batch directory passed to "ansible-vault rekey --batch-dir DIR"')
 
     def post_process_args(self, options):
         options = super(VaultCLI, self).post_process_args(options)
 
         display.verbosity = options.verbosity
 
-        if options.vault_ids:
+        if getattr(options, 'vault_ids', None):
             for vault_id in options.vault_ids:
                 if u';' in vault_id:
                     raise AnsibleOptionsError("'%s' is not a valid vault id. The character ';' is not allowed in vault ids" % vault_id)
 
         if getattr(options, 'output_file', None) and len(options.args) > 1:
             raise AnsibleOptionsError("At most one input file may be used with the --output option")
+
+        if options.action == 'rekey' and getattr(options, 'batch_dir', None):
+            if not options.args:
+                raise AnsibleOptionsError(
+                    "ansible-vault rekey --batch-dir DIR requires at least one file name "
+                    "(the names of the files inside DIR to rekey)"
+                )
+            if len(set(options.args)) != len(options.args):
+                raise AnsibleOptionsError("Duplicate file names are not allowed in a --batch-dir rekey")
 
         if options.action == 'encrypt_string':
             if '-' in options.args or options.encrypt_string_stdin_name or (not options.args and not options.encrypt_string_prompt):
@@ -155,6 +178,18 @@ class VaultCLI(CLI):
         # set default restrictive umask
         old_umask = os.umask(0o077)
 
+        action = context.CLIARGS['action']
+
+        # Batch recovery is passwordless: it only replays the on-disk batch
+        # journal/backups, so skip all vault secret setup entirely.
+        if action == 'rekey-recover':
+            self.editor = VaultEditor(VaultLib([]))
+            try:
+                context.CLIARGS['func']()
+            finally:
+                os.umask(old_umask)
+            return
+
         vault_ids = list(context.CLIARGS['vault_ids'])
 
         # there are 3 types of actions, those that just 'read' (decrypt, view) and only
@@ -164,8 +199,6 @@ class VaultCLI(CLI):
 
         default_vault_ids = C.DEFAULT_VAULT_IDENTITY_LIST
         vault_ids = default_vault_ids + vault_ids
-
-        action = context.CLIARGS['action']
 
         # TODO: instead of prompting for these before, we could let VaultEditor
         #       call a callback when it needs it.
@@ -474,12 +507,32 @@ class VaultCLI(CLI):
 
     def execute_rekey(self):
         ''' re-encrypt a vaulted file with a new secret, the previous secret is required '''
+        batch_dir = context.CLIARGS.get('batch_dir')
+        if batch_dir:
+            # --batch-dir DIR A B ...: the positional args are bare file names
+            # inside DIR; the existing old/new vault secret and vault id options
+            # are used exactly like the plain rekey path.
+            names = context.CLIARGS['args']
+            self.editor.rekey_batch(batch_dir, names,
+                                    self.new_encrypt_secret,
+                                    self.new_encrypt_vault_id)
+            display.display("Batch rekey successful for %d file(s) in %s"
+                            % (len(names), to_text(batch_dir)), stderr=True)
+            return
+
         for f in context.CLIARGS['args']:
             # FIXME: plumb in vault_id, use the default new_vault_secret for now
             self.editor.rekey_file(f, self.new_encrypt_secret,
                                    self.new_encrypt_vault_id)
 
         display.display("Rekey successful", stderr=True)
+
+    def execute_rekey_recover(self):
+        ''' recover an interrupted --batch-dir rekey without a vault password '''
+        directory = context.CLIARGS['directory']
+        self.editor.recover_rekey(directory)
+        display.display("Vault rekey batch recovery completed for %s" % to_text(directory),
+                        stderr=True)
 
 
 def main(args=None):

@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import json
 import os
 import random
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,7 @@ import warnings
 from binascii import hexlify
 from binascii import unhexlify
 from binascii import Error as BinasciiError
+from datetime import datetime, timezone
 
 HAS_CRYPTOGRAPHY = False
 CRYPTOGRAPHY_BACKEND = None
@@ -67,6 +70,24 @@ CIPHER_WRITE_ALLOWLIST = frozenset((u'AES256',))
 # (used in VaultFile header) to a cipher class
 
 NEED_CRYPTO_LIBRARY = "ansible-vault requires the cryptography library in order to function"
+
+# Crash-safe batch rekey machinery.
+#
+# A batch lives in a private work directory inside the user supplied batch
+# directory (the directory that contains the named files).  The journal
+# (batch.json) records only file names, sizes, permissions and progress; it
+# never contains plaintext or vault passwords.  The old/ and new/ subdirectories
+# hold verbatim copies of the old ciphertext and staged new ciphertext, so an
+# interrupted batch can be recovered without the new password.
+BATCH_WORK_DIRNAME = '.ansible-vault-rekey-batch'
+BATCH_STATE_FILENAME = 'batch.json'
+BATCH_LOCK_FILENAME = 'batch.lock'
+BATCH_OLD_DIRNAME = 'old'
+BATCH_NEW_DIRNAME = 'new'
+BATCH_TMP_PREFIX = '.ansible-vault-rekey-'
+BATCH_STATE_FORMAT = 'ansible-vault-rekey-batch/1'
+# File names that can never be batch members (path components / stdin marker).
+BATCH_NAME_RESERVED = frozenset(('-', '.', '..'))
 
 
 class AnsibleVaultError(AnsibleError):
@@ -970,6 +991,13 @@ class VaultEditor:
 
     def plaintext(self, filename):
 
+        # Refuse to reveal plaintext for a file that belongs to an unfinished
+        # batch rekey/recovery: the on-disk content may be a mix of old and new
+        # ciphertext and the batch must be recovered first.
+        batch_block = self._batch_view_block_error(filename)
+        if batch_block is not None:
+            raise batch_block
+
         b_vaulttext = self.read_data(filename)
         vaulttext = to_text(b_vaulttext)
 
@@ -1019,6 +1047,604 @@ class VaultEditor:
 
         display.vvvvv(u'Rekeyed file "%s" (decrypted with vault id "%s") was encrypted with new vault-id "%s" and vault secret %s' %
                       (to_text(filename), to_text(vault_id_used), to_text(new_vault_id), to_text(new_vault_secret)))
+
+    # ------------------------------------------------------------------
+    # Crash-safe batch rekey and recovery
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _batch_now():
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _batch_resolve_directory(directory):
+        """Validate and canonicalize a batch directory argument."""
+        if directory is None:
+            raise AnsibleVaultError("A batch directory is required")
+        try:
+            directory = os.path.abspath(os.fspath(directory))
+        except (TypeError, ValueError) as exc:
+            raise AnsibleVaultError("Invalid batch directory '%s': %s" % (to_native(directory), to_native(exc)))
+        if not os.path.isdir(directory):
+            raise AnsibleVaultError(
+                "Batch directory '%s' does not exist or is not a directory" % directory
+            )
+        return directory
+
+    @staticmethod
+    def _batch_validate_names(names):
+        """Validate the batch member list.
+
+        Names must be non-empty strings, unique, contain no path separator and
+        must not be the reserved names ``-``, ``.`` or ``..``.
+        """
+        if isinstance(names, (str, bytes)) or not isinstance(names, (list, tuple)):
+            raise AnsibleVaultError(
+                "rekey_batch requires 'names' to be a non-empty list of file name strings"
+            )
+
+        validated = []
+        seen = set()
+        for name in names:
+            if not isinstance(name, str):
+                raise AnsibleVaultError(
+                    "Batch file names must be strings, got %r" % (name,)
+                )
+            if not name:
+                raise AnsibleVaultError("Batch file names must not be empty")
+            if '\x00' in name:
+                raise AnsibleVaultError("Batch file names must not contain NUL bytes: %r" % (name,))
+            if '/' in name:
+                raise AnsibleVaultError(
+                    "Batch file names must be plain file names inside the batch directory, "
+                    "path separators are not allowed: %r" % (name,)
+                )
+            if name in BATCH_NAME_RESERVED:
+                raise AnsibleVaultError("'%s' is not a valid batch file name" % name)
+            if name in seen:
+                raise AnsibleVaultError("Duplicate batch file name: '%s'" % name)
+            seen.add(name)
+            validated.append(name)
+
+        if not validated:
+            raise AnsibleVaultError(
+                "rekey_batch requires 'names' to be a non-empty list of file name strings"
+            )
+        return validated
+
+    def _batch_work_dir(self, directory):
+        return os.path.join(directory, BATCH_WORK_DIRNAME)
+
+    def _batch_state_path(self, directory):
+        return os.path.join(self._batch_work_dir(directory), BATCH_STATE_FILENAME)
+
+    @staticmethod
+    def _fsync_directory(path):
+        """Best-effort fsync of a directory so renames/unlinks are durable."""
+        flags = os.O_RDONLY
+        if hasattr(os, 'O_DIRECTORY'):
+            flags |= os.O_DIRECTORY
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def _batch_read_state(self, directory):
+        """Load the batch journal, returning None when no journal exists."""
+        state_path = self._batch_state_path(directory)
+        if not os.path.isfile(state_path):
+            return None
+        try:
+            with open(state_path, 'rb') as state_fh:
+                state = json.loads(state_fh.read().decode('utf-8'))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise AnsibleVaultError(
+                "Unable to read vault rekey batch state '%s': %s" % (state_path, to_native(exc))
+            )
+        if not isinstance(state, dict) or not isinstance(state.get('names'), list):
+            raise AnsibleVaultError("Invalid vault rekey batch state in '%s'" % state_path)
+        return state
+
+    def _batch_write_state(self, work_dir, state):
+        """Atomically persist the batch journal (metadata only, never secrets)."""
+        state_path = os.path.join(work_dir, BATCH_STATE_FILENAME)
+        payload = json.dumps(state, indent=2, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        fd, tmp_path = tempfile.mkstemp(prefix='.batch-state-', suffix='.tmp', dir=work_dir)
+        try:
+            with os.fdopen(fd, 'wb') as state_fh:
+                state_fh.write(payload)
+                state_fh.flush()
+                os.fsync(state_fh.fileno())
+            os.replace(tmp_path, state_path)
+            self._fsync_directory(work_dir)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def _batch_acquire_lock(self, work_dir):
+        """Acquire the non-blocking exclusive batch lock for a directory."""
+        os.makedirs(work_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(work_dir, 0o700)
+        except OSError:
+            pass
+        lock_path = os.path.join(work_dir, BATCH_LOCK_FILENAME)
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(lock_fd)
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                raise AnsibleVaultError(
+                    "Another vault rekey batch or recovery operation is already running "
+                    "in directory '%s'" % os.path.dirname(work_dir)
+                )
+            raise AnsibleVaultError(
+                "Unable to acquire batch lock '%s': %s" % (lock_path, to_native(exc))
+            )
+        return lock_fd
+
+    @staticmethod
+    def _batch_release_lock(lock_fd):
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+    def _batch_check_named_file(self, directory, name):
+        """Return (path, lstat result) for a batch member, rejecting links/non-regular files."""
+        path = os.path.join(directory, name)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            raise AnsibleVaultError(
+                "Batch file '%s' does not exist in directory '%s'" % (name, directory)
+            )
+        except OSError as exc:
+            raise AnsibleVaultError(
+                "Unable to stat batch file '%s': %s" % (path, to_native(exc))
+            )
+        if stat.S_ISLNK(st.st_mode):
+            raise AnsibleVaultError(
+                "Batch file '%s' is a symbolic link; only ordinary regular files are allowed" % name
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise AnsibleVaultError(
+                "Batch entry '%s' is not an ordinary regular file; only regular files are allowed" % name
+            )
+        if st.st_nlink > 1:
+            raise AnsibleVaultError(
+                "Batch file '%s' is a hard link (link count %d); hard links are not allowed"
+                % (name, st.st_nlink)
+            )
+        return path, st
+
+    def _batch_atomic_write(self, dest_path, data, mode=None):
+        """Write complete bytes to dest via a same-directory temp file and atomic rename."""
+        dest_dir = os.path.dirname(dest_path) or '.'
+        fd, tmp_path = tempfile.mkstemp(prefix=BATCH_TMP_PREFIX, dir=dest_dir)
+        try:
+            if mode is not None:
+                os.fchmod(fd, stat.S_IMODE(mode))
+            with os.fdopen(fd, 'wb') as dest_fh:
+                dest_fh.write(data)
+                dest_fh.flush()
+                os.fsync(dest_fh.fileno())
+            os.replace(tmp_path, dest_path)
+            self._fsync_directory(dest_dir)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def _batch_preserve_metadata(self, path, st):
+        try:
+            os.chmod(path, stat.S_IMODE(st.st_mode))
+            os.chown(path, st.st_uid, st.st_gid)
+        except OSError as exc:
+            raise AnsibleVaultError(
+                "Unable to preserve permissions/ownership of '%s': %s" % (path, to_native(exc))
+            )
+
+    def _batch_replace_target(self, target_path, b_data, prev_st):
+        """Atomically replace a target with complete new ciphertext, keeping its metadata."""
+        self._batch_atomic_write(target_path, b_data, mode=stat.S_IMODE(prev_st.st_mode))
+        self._batch_preserve_metadata(target_path, prev_st)
+
+    def _batch_pending_message(self, directory, state):
+        names = state.get('names') or []
+        return (
+            "A vault rekey batch is unfinished in directory '%s' (files: %s). "
+            "Refusing to start another batch; recover it first with: "
+            "ansible-vault rekey-recover %s"
+            % (directory, ', '.join(to_text(n) for n in names), directory)
+        )
+
+    def _batch_view_block_error(self, filename):
+        """Return an AnsibleVaultError if filename is a member of a pending batch, else None."""
+        if filename == '-':
+            return None
+        try:
+            abs_filename = os.path.abspath(os.fspath(filename))
+        except (TypeError, ValueError):
+            return None
+        directory = os.path.dirname(abs_filename)
+        base_name = os.path.basename(abs_filename)
+        state = self._batch_read_state(directory)
+        if state is not None and base_name in (state.get('names') or []):
+            return AnsibleVaultError(
+                "Cannot view '%s': the vault rekey batch in directory '%s' is incomplete. "
+                "Run 'ansible-vault rekey-recover %s' before viewing files in this batch."
+                % (to_text(filename), directory, directory)
+            )
+        return None
+
+    def _batch_sweep_temp_files(self, directory):
+        """Remove leftover atomic-write temp files from a killed batch operation."""
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.startswith(BATCH_TMP_PREFIX) or entry == BATCH_WORK_DIRNAME:
+                continue
+            path = os.path.join(directory, entry)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def rekey_batch(self, directory, names, new_vault_secret, new_vault_id=None, *, after_replace=None):
+        """Rekey a named set of files in one directory as one crash-recoverable batch.
+
+        All named files are first validated and decrypted with the vault secrets
+        configured on this ``VaultEditor`` (the old password/vault ids).  If any
+        file cannot be decrypted, or any name/path/link rule is violated, the
+        whole batch is rejected and no target file is modified.
+
+        Each file is replaced atomically with ciphertext produced with
+        ``new_vault_secret`` (and optionally ``new_vault_id``); the previous
+        ciphertext is backed up verbatim in the private batch work directory so
+        :meth:`recover_rekey` can roll the whole batch back.  After each file is
+        replaced and the journal is durable, ``after_replace(name)`` is called;
+        the next file is not started and the method does not return success until
+        the callback returns.
+
+        A directory can have at most one live batch/recovery operation (guarded
+        by an exclusive lock) and a leftover batch journal causes new batches to
+        be rejected until :meth:`recover_rekey` is run.
+
+        :returns: ``None`` on success.
+        :raises AnsibleVaultError: for validation, decryption, locking or state
+            conflicts.  Exceptions raised by ``after_replace`` propagate to the
+            caller and leave the batch pending for recovery.
+        """
+        directory = self._batch_resolve_directory(directory)
+        names = self._batch_validate_names(names)
+
+        if new_vault_secret is None:
+            raise AnsibleVaultError("A new vault secret is required for batch rekey")
+        verify_secret_is_not_empty(
+            getattr(new_vault_secret, 'bytes', None),
+            msg='Invalid new vault password was provided for batch rekey'
+        )
+
+        if after_replace is not None and not callable(after_replace):
+            raise AnsibleVaultError("after_replace must be callable when provided")
+
+        # Validate every member entry up front: ordinary files inside DIR only,
+        # no symbolic or hard links.
+        targets = {}
+        for name in names:
+            path, st = self._batch_check_named_file(directory, name)
+            targets[name] = (path, st)
+
+        # A leftover journal means an interrupted batch/recovery is pending.
+        pending_state = self._batch_read_state(directory)
+        if pending_state is not None:
+            raise AnsibleVaultError(self._batch_pending_message(directory, pending_state))
+
+        # Whole-batch preflight: decrypt every file with the current (old) vault
+        # secrets before creating work state or touching any target.
+        prepared = {}
+        for name in names:
+            path, _st = targets[name]
+            b_old_vaulttext = self.read_data(path)
+            try:
+                b_plaintext, _vault_id_used, _vault_secret_used = \
+                    self.vault.decrypt_and_get_vault_id(to_text(b_old_vaulttext), filename=path)
+            except AnsibleError as exc:
+                raise AnsibleVaultError(
+                    "Batch rekey rejected: file '%s' could not be decrypted with the current "
+                    "vault secret; no batch changes were made: %s" % (name, to_native(exc))
+                ) from exc
+            prepared[name] = (b_old_vaulttext, b_plaintext)
+
+        work_dir = self._batch_work_dir(directory)
+        lock_fd = self._batch_acquire_lock(work_dir)
+        try:
+            # Re-check the journal while holding the lock (race with another
+            # process that finished/died between the pre-check and locking).
+            state = self._batch_read_state(directory)
+            if state is not None:
+                raise AnsibleVaultError(self._batch_pending_message(directory, state))
+
+            old_dir = os.path.join(work_dir, BATCH_OLD_DIRNAME)
+            new_dir = os.path.join(work_dir, BATCH_NEW_DIRNAME)
+            os.makedirs(old_dir, mode=0o700, exist_ok=True)
+            os.makedirs(new_dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(old_dir, 0o700)
+                os.chmod(new_dir, 0o700)
+            except OSError:
+                pass
+
+            state = {
+                'format': BATCH_STATE_FORMAT,
+                'directory': directory,
+                'created_at': self._batch_now(),
+                'updated_at': self._batch_now(),
+                'phase': 'rekey',
+                'recovery_direction': None,
+                'new_vault_id': new_vault_id,
+                'names': names,
+                'files': {},
+            }
+            for name in names:
+                _path, st = targets[name]
+                state['files'][name] = {
+                    'state': 'planned',
+                    'mode': stat.S_IMODE(st.st_mode),
+                    'uid': st.st_uid,
+                    'gid': st.st_gid,
+                    'size': st.st_size,
+                }
+            self._batch_write_state(work_dir, state)
+
+            # A fresh VaultLib for encryption only; the new secret is passed
+            # explicitly so the old self.vault secrets are never reused for writing.
+            new_vault = VaultLib(secrets={})
+
+            for name in names:
+                path, prev_st = targets[name]
+                b_old_vaulttext, b_plaintext = prepared[name]
+                file_state = state['files'][name]
+
+                # 1) Durable verbatim backup of the complete old ciphertext.
+                old_backup = os.path.join(old_dir, name)
+                self._batch_atomic_write(old_backup, b_old_vaulttext, mode=0o600)
+                file_state['state'] = 'backed_up'
+                file_state['updated_at'] = self._batch_now()
+                state['updated_at'] = file_state['updated_at']
+                self._batch_write_state(work_dir, state)
+
+                # 2) Encrypt the original plaintext with the new secret/vault id.
+                #    Only ciphertext is ever written to the work directory.
+                b_new_vaulttext = new_vault.encrypt(
+                    b_plaintext, new_vault_secret, vault_id=new_vault_id
+                )
+
+                # 3) Stage the complete new ciphertext in the work directory.
+                new_staged = os.path.join(new_dir, name)
+                self._batch_atomic_write(new_staged, b_new_vaulttext, mode=0o600)
+                file_state['state'] = 'staged'
+                self._batch_write_state(work_dir, state)
+
+                # 4) Atomically swap the target to the complete new ciphertext,
+                #    preserving its permission bits and ownership.
+                self._batch_replace_target(path, b_new_vaulttext, prev_st)
+                file_state['state'] = 'replaced'
+                file_state['replaced_at'] = self._batch_now()
+                state['updated_at'] = file_state['replaced_at']
+                self._batch_write_state(work_dir, state)
+
+                # 5) Report completion only after the swap and journal are durable;
+                #    do not proceed to the next file (or report success) until the
+                #    callback returns.
+                if after_replace is not None:
+                    after_replace(name)
+
+            # Every member is now new ciphertext and all callbacks returned:
+            # the batch is complete, remove every work artifact.
+            shutil.rmtree(work_dir)
+            self._batch_sweep_temp_files(directory)
+            self._fsync_directory(directory)
+            return None
+        finally:
+            self._batch_release_lock(lock_fd)
+
+    def _batch_decide_recovery_direction(self, directory, work_dir, state):
+        """Choose the recovery direction from durable on-disk evidence.
+
+        If every target already holds exactly the staged new ciphertext the
+        forward rekey had completed for the whole batch, recovery finalizes the
+        new state (the files are then readable with the new password and vault
+        id).  Otherwise the batch is mixed/partial and recovery rolls the whole
+        batch back to the verbatim old ciphertext backups.
+        """
+        new_dir = os.path.join(work_dir, BATCH_NEW_DIRNAME)
+        for name in state['names']:
+            target_path = os.path.join(directory, name)
+            staged_path = os.path.join(new_dir, name)
+            try:
+                with open(target_path, 'rb') as target_fh:
+                    b_target = target_fh.read()
+                with open(staged_path, 'rb') as staged_fh:
+                    b_staged = staged_fh.read()
+            except OSError:
+                return 'rollback'
+            if b_target != b_staged:
+                return 'rollback'
+        return 'commit'
+
+    def _batch_rollback_recovery(self, directory, work_dir, state):
+        """Restore every target to its verbatim old ciphertext backup.
+
+        Progress is journaled per file so a kill during recovery is resumed in
+        the same rollback direction on the next call.
+        """
+        old_dir = os.path.join(work_dir, BATCH_OLD_DIRNAME)
+        files_state = state.setdefault('files', {})
+
+        for name in state['names']:
+            target_path = os.path.join(directory, name)
+            backup_path = os.path.join(old_dir, name)
+            file_state = files_state.setdefault(name, {})
+
+            backup_exists = os.path.isfile(backup_path) and not os.path.islink(backup_path)
+            if backup_exists:
+                b_old = self.read_data(backup_path)
+
+                current_bytes = None
+                try:
+                    current_st = os.lstat(target_path)
+                    if stat.S_ISREG(current_st.st_mode):
+                        with open(target_path, 'rb') as target_fh:
+                            current_bytes = target_fh.read()
+                except OSError:
+                    current_st = None
+
+                if current_bytes != b_old:
+                    mode = file_state.get('mode')
+                    if mode is None and current_st is not None:
+                        mode = stat.S_IMODE(current_st.st_mode)
+                    self._batch_atomic_write(
+                        target_path, b_old, mode=mode if mode is not None else 0o600
+                    )
+                    uid = file_state.get('uid')
+                    gid = file_state.get('gid')
+                    try:
+                        if uid is not None and gid is not None:
+                            os.chown(target_path, uid, gid)
+                        elif current_st is not None:
+                            os.chown(target_path, current_st.st_uid, current_st.st_gid)
+                        if mode is not None:
+                            os.chmod(target_path, mode)
+                    except OSError as exc:
+                        raise AnsibleVaultError(
+                            "Unable to restore permissions/ownership of '%s': %s"
+                            % (target_path, to_native(exc))
+                        )
+
+                file_state['recovery_state'] = 'restored'
+            else:
+                # No backup was ever written for this member; the protocol writes
+                # the backup before replacing the target, so this target was
+                # never modified and still holds its original ciphertext.
+                file_state['recovery_state'] = 'untouched'
+
+            file_state['updated_at'] = self._batch_now()
+            state['updated_at'] = file_state['updated_at']
+            self._batch_write_state(work_dir, state)
+
+    def _batch_commit_recovery(self, directory, work_dir, state):
+        """Finalize a batch whose forward replacements all completed."""
+        new_dir = os.path.join(work_dir, BATCH_NEW_DIRNAME)
+        files_state = state.setdefault('files', {})
+
+        for name in state['names']:
+            target_path = os.path.join(directory, name)
+            staged_path = os.path.join(new_dir, name)
+            b_target = self.read_data(target_path)
+            b_staged = self.read_data(staged_path)
+            if b_target != b_staged:
+                # Direction was fixed as 'commit' when recovery started; never
+                # switch direction mid-recovery.
+                raise AnsibleVaultError(
+                    "Batch recovery cannot finalize the new ciphertext for '%s': "
+                    "the target does not match the staged rekey output" % name
+                )
+            file_state = files_state.setdefault(name, {})
+            file_state['recovery_state'] = 'committed'
+            file_state['updated_at'] = self._batch_now()
+            state['updated_at'] = file_state['updated_at']
+            self._batch_write_state(work_dir, state)
+
+    def recover_rekey(self, directory):
+        """Recover an interrupted batch rekey in ``directory`` without a password.
+
+        The recovery direction is derived from the durable journal and file
+        artifacts and then persisted, so if recovery itself is killed after
+        writing targets a retry completes the same direction:
+
+        * if the forward rekey had replaced every member with its complete new
+          ciphertext, the new batch is finalized (readable with the new vault
+          secret and vault id);
+        * otherwise every member is restored byte-for-byte from the verbatim
+          old-ciphertext backups (members never replaced are left untouched).
+
+        If no batch work directory/journal exists, recovery succeeds and leaves
+        all files untouched.
+
+        :returns: ``None`` on success.
+        :raises AnsibleVaultError: if the directory is invalid, another batch
+            operation is live, or the journal/artifacts are unusable.
+        """
+        directory = self._batch_resolve_directory(directory)
+        work_dir = self._batch_work_dir(directory)
+
+        if not os.path.exists(work_dir):
+            # No batch was ever started in this directory.
+            return None
+
+        if os.path.islink(work_dir) or not os.path.isdir(work_dir):
+            raise AnsibleVaultError(
+                "Batch work path '%s' is not a directory" % work_dir
+            )
+
+        lock_fd = self._batch_acquire_lock(work_dir)
+        try:
+            state = self._batch_read_state(directory)
+            if state is None:
+                # A work directory without a journal can only be the remnant of a
+                # process killed before the journal was written; targets are never
+                # modified before that point.  Remove the stale workspace.
+                shutil.rmtree(work_dir, ignore_errors=True)
+                self._batch_sweep_temp_files(directory)
+                self._fsync_directory(directory)
+                return None
+
+            direction = state.get('recovery_direction')
+            if direction not in ('rollback', 'commit'):
+                direction = self._batch_decide_recovery_direction(directory, work_dir, state)
+                state['recovery_direction'] = direction
+                state['phase'] = 'recover'
+                state['updated_at'] = self._batch_now()
+                # Persist the chosen direction before touching any target so a
+                # retry after another kill resumes the same direction.
+                self._batch_write_state(work_dir, state)
+
+            if direction == 'commit':
+                self._batch_commit_recovery(directory, work_dir, state)
+            else:
+                self._batch_rollback_recovery(directory, work_dir, state)
+
+            shutil.rmtree(work_dir)
+            self._batch_sweep_temp_files(directory)
+            self._fsync_directory(directory)
+            return None
+        finally:
+            self._batch_release_lock(lock_fd)
 
     def read_data(self, filename):
 
