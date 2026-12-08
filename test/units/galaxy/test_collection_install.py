@@ -1012,3 +1012,426 @@ def test_verify_file_signatures(signatures: list[str], required_successful_count
                 required_successful_count,
                 ignore_errors
             ) == expected_success
+
+
+NAMESPACE_SIGNER_FPR_1 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+NAMESPACE_SIGNER_FPR_2 = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+NAMESPACE_SIGNER_FPR_3 = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'
+
+
+def test_parse_namespace_signers_policy_valid():
+    policy = collection.parse_namespace_signers_policy(json.dumps({
+        'ns_one': [NAMESPACE_SIGNER_FPR_1],
+        'ns_two': [NAMESPACE_SIGNER_FPR_1, NAMESPACE_SIGNER_FPR_2],
+    }))
+    assert policy == {
+        'ns_one': frozenset([NAMESPACE_SIGNER_FPR_1]),
+        'ns_two': frozenset([NAMESPACE_SIGNER_FPR_1, NAMESPACE_SIGNER_FPR_2]),
+    }
+
+
+@pytest.mark.parametrize(
+    'raw_policy',
+    (
+        '{}',  # empty object
+        '[]',  # not an object
+        '"ns_one"',  # not an object
+        '{"ns_one": []}',  # empty fingerprint list
+        '{"ns_one": {}}',  # fingerprints not a list
+        '{"ns_one": "AAAA"}',  # fingerprints not a list
+        '{"ns_one": ["AAAA"]}',  # fingerprint too short
+        '{"ns_one": ["' + 'A' * 39 + '"]}',  # fingerprint too short
+        '{"ns_one": ["' + 'A' * 41 + '"]}',  # fingerprint too long
+        '{"ns_one": ["' + 'a' * 40 + '"]}',  # fingerprint not uppercase
+        '{"ns_one": ["' + 'G' * 40 + '"]}',  # fingerprint not hex
+        '{"ns_one": [1]}',  # fingerprint not a string
+        '{"ns_one": ["' + 'A' * 40 + '", "' + 'A' * 40 + '"]}',  # duplicate fingerprint
+        '{"ns_one": ["' + 'A' * 40 + '"], "ns_one": ["' + 'B' * 40 + '"]}',  # duplicate key
+        '{"": ["' + 'A' * 40 + '"]}',  # empty namespace
+        'not json',
+    ),
+)
+def test_parse_namespace_signers_policy_invalid(raw_policy):
+    with pytest.raises(AnsibleError, match='Invalid --namespace-signers value'):
+        collection.parse_namespace_signers_policy(raw_policy)
+
+
+def test_get_validsig_primary_fingerprints():
+    status_out = '\n'.join((
+        '[GNUPG:] SIG_ID abcdef 1 2',
+        '[GNUPG:] VALIDSIG %s 2024-01-01 1700000000 0 4 0 1 8 00 %s' % ('F' * 40, NAMESPACE_SIGNER_FPR_1),
+        # the same subject repeated is only counted once
+        '[GNUPG:] VALIDSIG %s 2024-01-01 1700000000 0 4 0 1 8 00 %s' % ('F' * 40, NAMESPACE_SIGNER_FPR_1),
+        '[GNUPG:] VALIDSIG %s 2024-01-01 1700000000 0 4 0 1 8 00 %s' % ('E' * 40, NAMESPACE_SIGNER_FPR_2),
+        # lowercase primary key fingerprints are not counted
+        '[GNUPG:] VALIDSIG %s 2024-01-01 1700000000 0 4 0 1 8 00 %s' % ('D' * 40, 'a' * 40),
+        # truncated status lines without a primary key fingerprint are not counted
+        '[GNUPG:] VALIDSIG %s' % ('C' * 40),
+        '[GNUPG:] GOODSIG %s user' % ('B' * 40),
+    ))
+    assert collection._get_validsig_primary_fingerprints(status_out) == {
+        NAMESPACE_SIGNER_FPR_1, NAMESPACE_SIGNER_FPR_2,
+    }
+
+
+def _make_signed_collection_tarball(directory, namespace, name, version, dependencies):
+    """Build a minimal but installable collection tarball."""
+    manifest = {
+        'collection_info': {
+            'namespace': namespace,
+            'name': name,
+            'version': version,
+            'authors': [],
+            'readme': None,
+            'tags': [],
+            'description': None,
+            'license': [],
+            'license_file': None,
+            'dependencies': dependencies,
+            'repository': None,
+            'documentation': None,
+            'homepage': None,
+            'issues': None,
+        },
+        'file_manifest_file': {
+            'name': 'FILES.json',
+            'ftype': 'file',
+            'chksum_type': 'sha256',
+            'chksum_sha256': '0' * 64,
+            'format': 1,
+        },
+        'format': 1,
+    }
+    files_manifest = {
+        'files': [
+            {'name': '.', 'ftype': 'dir', 'chksum_type': None, 'chksum_sha256': None, 'format': 1},
+        ],
+        'format': 1,
+    }
+    tarball_path = os.path.join(directory, '%s-%s-%s.tar.gz' % (namespace, name, version))
+    with tarfile.open(to_bytes(tarball_path), 'w:gz') as tar:
+        for member_name, data in (('MANIFEST.json', manifest), ('FILES.json', files_manifest)):
+            payload = to_bytes(json.dumps(data))
+            member = tarfile.TarInfo(member_name)
+            member.size = len(payload)
+            tar.addfile(member, BytesIO(payload))
+    return tarball_path
+
+
+def _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, download_dir):
+    """Mock a Galaxy server, artifact downloads and GPG for namespace signers tests.
+
+    :param universe: {fqcn: {version: {dependency_fqcn: version_specifier}}}
+    :param signers: {(fqcn, version): [primary key fingerprints]}
+    :return: a list recording every run_gpg_verify call.
+    """
+    tarballs = {}
+    for fqcn, versions in universe.items():
+        namespace, name = fqcn.split('.')
+        for version, dependencies in versions.items():
+            tarballs[(fqcn, version)] = _make_signed_collection_tarball(
+                download_dir, namespace, name, version, dependencies,
+            )
+
+    signature_fingerprints = {}
+    for (fqcn, version), fingerprints in signers.items():
+        for idx, fingerprint in enumerate(fingerprints):
+            signature_fingerprints['sig-%s-%s-%d' % (fqcn, version, idx)] = fingerprint
+
+    def get_collection_versions(namespace, name):
+        return list(universe.get('%s.%s' % (namespace, name), {}))
+
+    def get_collection_version_metadata(namespace, name, version):
+        fqcn = '%s.%s' % (namespace, name)
+        signatures = [
+            {'signature': signature}
+            for signature in get_collection_signatures(namespace, name, version)
+        ]
+        return api.CollectionVersionMetadata(
+            namespace, name, version,
+            'https://galaxy.ansible.com/download/%s-%s.tar.gz' % (fqcn, version),
+            '0' * 64, universe[fqcn][version],
+            'https://galaxy.ansible.com/signatures/', signatures,
+        )
+
+    def get_collection_signatures(namespace, name, version):
+        fqcn = '%s.%s' % (namespace, name)
+        return [
+            'sig-%s-%s-%d' % (fqcn, version, idx)
+            for idx in range(len(signers[(fqcn, version)]))
+        ]
+
+    monkeypatch.setattr(galaxy_server, 'get_collection_versions', MagicMock(side_effect=get_collection_versions))
+    monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', MagicMock(side_effect=get_collection_version_metadata))
+    monkeypatch.setattr(galaxy_server, 'get_collection_signatures', MagicMock(side_effect=get_collection_signatures))
+
+    def download_file(url, b_path, expected_hash, validate_certs, token=None, timeout=60):
+        file_name = url.rsplit('/', 1)[1][:-len('.tar.gz')]
+        fqcn, version = file_name.rsplit('-', 1)
+        return to_bytes(tarballs[(fqcn, version)])
+
+    monkeypatch.setattr(collection.concrete_artifact_manager, '_download_file', download_file)
+
+    gpg_calls = []
+
+    def run_gpg_verify(manifest_file, signature, keyring, display):
+        gpg_calls.append((manifest_file, signature, keyring))
+        fingerprint = signature_fingerprints[signature]
+        return (
+            '[GNUPG:] VALIDSIG %s 2024-01-01 1700000000 0 4 0 1 8 00 %s\n' % ('F' * 40, fingerprint),
+            0,
+        )
+
+    monkeypatch.setattr(collection, 'run_gpg_verify', run_gpg_verify)
+
+    # keep the tests hermetic; nothing is installed yet
+    monkeypatch.setattr(collection, 'find_existing_collections', MagicMock(return_value=iter([])))
+
+    return gpg_calls
+
+
+def _install_with_namespace_signers(requirements, output_path, galaxy_server, test_dir, policy, ignore_errors=False):
+    concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(
+        to_bytes(test_dir), validate_certs=False, keyring='/keyring',
+        required_signature_count='1', ignore_signature_errors=[],
+    )
+    collection.install_collections(
+        requirements, output_path, [galaxy_server], ignore_errors, False, False, False, False, False,
+        concrete_artifact_cm, False, False, set(),
+        namespace_signers=policy,
+    )
+
+
+def test_install_collections_with_namespace_signers(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {'ns_two.bbb': '*'}},
+        'ns_two.bbb': {'1.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+        ('ns_two.bbb', '1.0.0'): [NAMESPACE_SIGNER_FPR_2],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    gpg_calls = _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    output_path = os.path.join(test_dir, 'ansible_collections')
+    os.makedirs(output_path)
+    policy = collection.parse_namespace_signers_policy(
+        json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_1], 'ns_two': [NAMESPACE_SIGNER_FPR_2]})
+    )
+    requirements = [Requirement('ns_one.aaa', '*', None, 'galaxy', None)]
+    _install_with_namespace_signers(requirements, output_path, galaxy_server, test_dir, policy)
+
+    for fqcn in ('ns_one/aaa', 'ns_two/bbb'):
+        assert os.path.isfile(os.path.join(output_path, fqcn, 'MANIFEST.json'))
+        assert os.path.isfile(os.path.join(output_path, fqcn.replace('/', '.') + '-1.0.0.info', 'GALAXY.yml'))
+
+    # one GPG call per server, collection, version and signature;
+    # the install itself does not verify the same signatures again
+    assert len(gpg_calls) == 2
+    assert len({call[1] for call in gpg_calls}) == 2
+
+
+def test_install_collections_namespace_signers_unlisted_namespace(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {'ns_two.bbb': '*'}},
+        'ns_two.bbb': {'1.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+        ('ns_two.bbb', '1.0.0'): [NAMESPACE_SIGNER_FPR_2],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    output_path = os.path.join(test_dir, 'ansible_collections')
+    os.makedirs(output_path)
+    policy = collection.parse_namespace_signers_policy(json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_1]}))
+    requirements = [Requirement('ns_one.aaa', '*', None, 'galaxy', None)]
+    with pytest.raises(AnsibleError, match='Failed to find a collection dependency combination'):
+        _install_with_namespace_signers(requirements, output_path, galaxy_server, test_dir, policy)
+
+    assert os.listdir(output_path) == []
+
+
+def test_install_collections_namespace_signers_no_shared_fingerprint(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {'ns_two.bbb': '*'}},
+        'ns_two.bbb': {'1.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+        ('ns_two.bbb', '1.0.0'): [NAMESPACE_SIGNER_FPR_2],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    output_path = os.path.join(test_dir, 'ansible_collections')
+    os.makedirs(output_path)
+    policy = collection.parse_namespace_signers_policy(
+        json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_1], 'ns_two': [NAMESPACE_SIGNER_FPR_3]})
+    )
+    requirements = [Requirement('ns_one.aaa', '*', None, 'galaxy', None)]
+    # even --ignore-errors must not swallow the failure
+    with pytest.raises(AnsibleError, match='Failed to find a collection dependency combination'):
+        _install_with_namespace_signers(requirements, output_path, galaxy_server, test_dir, policy, ignore_errors=True)
+
+    assert os.listdir(output_path) == []
+
+
+def test_install_collections_namespace_signers_selects_common_signer_version(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {}},
+        'ns_one.ccc': {'1.0.0': {}, '2.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+        ('ns_one.ccc', '2.0.0'): [NAMESPACE_SIGNER_FPR_2],
+        ('ns_one.ccc', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    gpg_calls = _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    output_path = os.path.join(test_dir, 'ansible_collections')
+    os.makedirs(output_path)
+    policy = collection.parse_namespace_signers_policy(
+        json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_1, NAMESPACE_SIGNER_FPR_2]})
+    )
+    requirements = [
+        Requirement('ns_one.aaa', '*', None, 'galaxy', None),
+        Requirement('ns_one.ccc', '*', None, 'galaxy', None),
+    ]
+    _install_with_namespace_signers(requirements, output_path, galaxy_server, test_dir, policy)
+
+    # ns_one.ccc:2.0.0 is preferred by the resolver but does not share a signer
+    # with ns_one.aaa, so ns_one.ccc:1.0.0 must be selected instead
+    with open(os.path.join(output_path, 'ns_one', 'ccc', 'MANIFEST.json'), 'rb') as manifest_obj:
+        assert json.loads(to_text(manifest_obj.read()))['collection_info']['version'] == '1.0.0'
+    assert os.path.isfile(os.path.join(output_path, 'ns_one', 'aaa', 'MANIFEST.json'))
+
+    # each server, collection, version and signature was verified at most once
+    assert len(gpg_calls) == len({call[1] for call in gpg_calls})
+
+
+def test_install_collections_namespace_signers_reverify_installed(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    gpg_calls = _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    output_path = os.path.join(test_dir, 'ansible_collections')
+    os.makedirs(output_path)
+
+    # an already installed collection cannot substitute for this run's verification
+    installed_candidate = Candidate('ns_one.aaa', '1.0.0', os.path.join(output_path, 'ns_one', 'aaa'), 'dir', None)
+    monkeypatch.setattr(
+        collection, 'find_existing_collections', MagicMock(return_value=iter([installed_candidate])),
+    )
+
+    policy = collection.parse_namespace_signers_policy(json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_1]}))
+    requirements = [Requirement('ns_one.aaa', '*', None, 'galaxy', None)]
+    _install_with_namespace_signers(requirements, output_path, galaxy_server, test_dir, policy)
+
+    assert os.path.isfile(os.path.join(output_path, 'ns_one', 'aaa', 'MANIFEST.json'))
+    assert len(gpg_calls) == 1
+
+
+@pytest.mark.parametrize('cli_args,expected', (
+    (
+        ['ns_one.aaa', '--namespace-signers', '{"ns_one": ["%s"]}' % NAMESPACE_SIGNER_FPR_1],
+        'The --namespace-signers option requires --keyring',
+    ),
+    (
+        ['ns_one.aaa', '--namespace-signers', '{"ns_one": ["%s"]}' % NAMESPACE_SIGNER_FPR_1, '--keyring', '/keyring', '--no-deps'],
+        'The --namespace-signers option cannot be used with --no-deps',
+    ),
+    (
+        ['ns_one.aaa', '--namespace-signers', '{"ns_one": ["%s"]}' % NAMESPACE_SIGNER_FPR_1, '--keyring', '/keyring', '--disable-gpg-verify'],
+        'The --namespace-signers option cannot be used with --disable-gpg-verify',
+    ),
+    (
+        ['ns_one.aaa', '--namespace-signers', '{"ns_one": ["%s"]}' % NAMESPACE_SIGNER_FPR_1, '--keyring', '/keyring', '-r', '/requirements.yml'],
+        'The --namespace-signers option cannot be used with --requirements-file',
+    ),
+    (
+        ['ns_one.aaa', '--namespace-signers', '{}', '--keyring', '/keyring'],
+        'Invalid --namespace-signers value',
+    ),
+    (
+        ['git+https://github.com/org/repo.git', '--namespace-signers', '{"ns_one": ["%s"]}' % NAMESPACE_SIGNER_FPR_1, '--keyring', '/keyring'],
+        'The --namespace-signers option only accepts Galaxy collection names',
+    ),
+    (
+        ['ns_one.aaa', 'other.tar.gz', '--namespace-signers', '{"ns_one": ["%s"]}' % NAMESPACE_SIGNER_FPR_1, '--keyring', '/keyring'],
+        'The --namespace-signers option only accepts Galaxy collection names',
+    ),
+))
+def test_namespace_signers_cli_option_validation(cli_args, expected, tmp_path_factory):
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    # make sure a positional tarball arg exists so it is detected as a concrete artifact
+    open(os.path.join(test_dir, 'other.tar.gz'), 'wb').close()
+    cli_args = [arg if arg != 'other.tar.gz' else os.path.join(test_dir, arg) for arg in cli_args]
+
+    gc = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install'] + cli_args + ['-p', os.path.join(test_dir, 'install')])
+    with pytest.raises(AnsibleError, match=expected):
+        gc.run()
+
+
+def test_cli_install_with_namespace_signers(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {'ns_two.bbb': '*'}},
+        'ns_two.bbb': {'1.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+        ('ns_two.bbb', '1.0.0'): [NAMESPACE_SIGNER_FPR_2],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    gpg_calls = _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    # the CLI builds its own GalaxyAPI instances, so patch the class
+    monkeypatch.setattr(api.GalaxyAPI, 'get_collection_versions', galaxy_server.get_collection_versions)
+    monkeypatch.setattr(api.GalaxyAPI, 'get_collection_version_metadata', galaxy_server.get_collection_version_metadata)
+    monkeypatch.setattr(api.GalaxyAPI, 'get_collection_signatures', galaxy_server.get_collection_signatures)
+
+    output_path = os.path.join(test_dir, 'collections')
+    policy = json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_1], 'ns_two': [NAMESPACE_SIGNER_FPR_2]})
+    call_galaxy_cli([
+        'install', 'ns_one.aaa', '--namespace-signers', policy,
+        '--keyring', os.path.join(test_dir, 'keyring.kbx'),
+        '-p', output_path,
+    ])
+
+    for fqcn in ('ns_one/aaa', 'ns_two/bbb'):
+        assert os.path.isfile(os.path.join(output_path, 'ansible_collections', fqcn, 'MANIFEST.json'))
+    assert len(gpg_calls) == 2
+
+
+def test_cli_install_with_namespace_signers_failure(monkeypatch, tmp_path_factory, galaxy_server):
+    universe = {
+        'ns_one.aaa': {'1.0.0': {}},
+    }
+    signers = {
+        ('ns_one.aaa', '1.0.0'): [NAMESPACE_SIGNER_FPR_1],
+    }
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    _setup_namespace_signer_mocks(monkeypatch, galaxy_server, universe, signers, test_dir)
+
+    monkeypatch.setattr(api.GalaxyAPI, 'get_collection_versions', galaxy_server.get_collection_versions)
+    monkeypatch.setattr(api.GalaxyAPI, 'get_collection_version_metadata', galaxy_server.get_collection_version_metadata)
+    monkeypatch.setattr(api.GalaxyAPI, 'get_collection_signatures', galaxy_server.get_collection_signatures)
+
+    output_path = os.path.join(test_dir, 'collections')
+    policy = json.dumps({'ns_one': [NAMESPACE_SIGNER_FPR_2]})
+    with pytest.raises(AnsibleError, match='Failed to find a collection dependency combination'):
+        call_galaxy_cli([
+            'install', 'ns_one.aaa', '--namespace-signers', policy,
+            '--keyring', os.path.join(test_dir, 'keyring.kbx'),
+            '-p', output_path, '--ignore-errors',
+        ])
+
+    assert not os.path.exists(os.path.join(output_path, 'ansible_collections', 'ns_one'))

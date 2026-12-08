@@ -35,6 +35,7 @@ from ansible.galaxy.collection import (
     download_collections,
     find_existing_collections,
     install_collections,
+    parse_namespace_signers_policy,
     publish_collection,
     validate_collection_name,
     validate_collection_path,
@@ -45,7 +46,7 @@ from ansible.galaxy.collection.concrete_artifact_manager import (
     ConcreteArtifactsManager,
 )
 from ansible.galaxy.collection.gpg import GPG_ERROR_MAP
-from ansible.galaxy.dependency_resolution.dataclasses import Requirement
+from ansible.galaxy.dependency_resolution.dataclasses import Requirement, _is_concrete_artifact_pointer
 
 from ansible.galaxy.role import GalaxyRole
 from ansible.galaxy.token import BasicAuthToken, GalaxyToken, KeycloakToken, NoTokenSentinel
@@ -57,7 +58,7 @@ from ansible.module_utils import six
 from ansible.parsing.dataloader import DataLoader
 from ansible.playbook.role.requirement import RoleRequirement
 from ansible.template import Templar
-from ansible.utils.collection_loader import AnsibleCollectionConfig
+from ansible.utils.collection_loader import AnsibleCollectionConfig, AnsibleCollectionRef
 from ansible.utils.display import Display
 from ansible.utils.plugin_docs import get_versioned_doclink
 from ansible.utils.vars import load_extra_vars
@@ -150,6 +151,16 @@ def validate_signature_count(value):
         raise ValueError(f"{value} is not a valid signature count value")
 
     return value
+
+
+def _is_galaxy_name_with_optional_version(install_item):
+    """Whether the positional arg is a Galaxy collection name with optional version constraints."""
+    if ':' in install_item:
+        name = install_item.partition(':')[0]
+    else:
+        # packaging-style version constraints, e.g. ns.coll>=1.0
+        name = re.split(r'[<>=!~]', install_item, maxsplit=1)[0].strip()
+    return AnsibleCollectionRef.is_valid_collection_name(name)
 
 
 @dataclass
@@ -544,6 +555,14 @@ class GalaxyCLI(CLI):
                                         help='Install collection artifacts (tarballs) without contacting any distribution servers. '
                                              'This does not apply to collections in remote Git repositories or URLs to remote tarballs.'
                                         )
+            install_parser.add_argument('--namespace-signers', dest='namespace_signers', default=None, metavar='POLICY',
+                                        help='A JSON object mapping Galaxy namespaces to non-empty lists of approved 40 character '
+                                             'uppercase hex primary key fingerprints. Every collection installed from a listed '
+                                             'namespace, including transitive dependencies, must be signed by a key whose '
+                                             'fingerprint is approved for that namespace, and the collections selected from the '
+                                             'same namespace must share at least one approved fingerprint. Requires --keyring '
+                                             'and positional Galaxy collection names; cannot be combined with '
+                                             '--requirements-file, --no-deps or --disable-gpg-verify.')
         else:
             if self._implicit_role:
                 install_parser.add_argument('-r', '--role-file', dest='requirements',
@@ -988,6 +1007,32 @@ class GalaxyCLI(CLI):
             }
         return requirements
 
+    def _get_namespace_signers_policy(self):
+        """Validate the --namespace-signers option and its option combinations.
+
+        :return: None when the option was not given, otherwise the parsed policy.
+        """
+        raw_policy = context.CLIARGS.get('namespace_signers')
+        if raw_policy is None:
+            return None
+
+        if context.CLIARGS.get('requirements'):
+            raise AnsibleError(
+                'The --namespace-signers option cannot be used with --requirements-file. '
+                'Specify the collections as positional arguments instead.'
+            )
+        if context.CLIARGS.get('no_deps'):
+            raise AnsibleError(
+                'The --namespace-signers option cannot be used with --no-deps. '
+                'Dependencies must be resolved so that their signatures can be verified.'
+            )
+        if context.CLIARGS.get('disable_gpg_verify'):
+            raise AnsibleError('The --namespace-signers option cannot be used with --disable-gpg-verify.')
+        if not context.CLIARGS.get('keyring'):
+            raise AnsibleError('The --namespace-signers option requires --keyring to verify collection signatures.')
+
+        return parse_namespace_signers_policy(raw_policy)
+
     ############################
     # execute actions
     ############################
@@ -1329,8 +1374,20 @@ class GalaxyCLI(CLI):
         # TODO: Would be nice to share the same behaviour with args and -r in collections and roles.
         collection_requirements = []
         role_requirements = []
+        namespace_signers = None
         if context.CLIARGS['type'] == 'collection':
             collection_path = GalaxyCLI._resolve_path(context.CLIARGS['collections_path'])
+            namespace_signers = self._get_namespace_signers_policy()
+            if namespace_signers is not None:
+                # Reject non-Galaxy sources before any requirement parsing
+                # would reach out to them.
+                for install_item in install_items:
+                    if _is_concrete_artifact_pointer(install_item) or not _is_galaxy_name_with_optional_version(install_item):
+                        raise AnsibleError(
+                            'The --namespace-signers option only accepts Galaxy collection names '
+                            'with optional version constraints as positional arguments, but got '
+                            f"'{install_item}'."
+                        )
             requirements = self._require_one_of_collections_requirements(
                 install_items, requirements_file,
                 signatures=signatures,
@@ -1338,6 +1395,14 @@ class GalaxyCLI(CLI):
             )
 
             collection_requirements = requirements['collections']
+            if namespace_signers is not None:
+                for collection_requirement in collection_requirements:
+                    if collection_requirement.type != 'galaxy':
+                        raise AnsibleError(
+                            'The --namespace-signers option only accepts Galaxy collection names '
+                            'with optional version constraints as positional arguments, but got '
+                            f"'{collection_requirement}'."
+                        )
             if requirements['roles']:
                 display.vvv(two_type_warning.format('role'))
         else:
@@ -1392,10 +1457,11 @@ class GalaxyCLI(CLI):
             self._execute_install_collection(
                 collection_requirements, collection_path,
                 artifacts_manager=artifacts_manager,
+                namespace_signers=namespace_signers,
             )
 
     def _execute_install_collection(
-            self, requirements, path, artifacts_manager,
+            self, requirements, path, artifacts_manager, namespace_signers=None,
     ):
         force = context.CLIARGS['force']
         ignore_errors = context.CLIARGS['ignore_errors']
@@ -1446,6 +1512,7 @@ class GalaxyCLI(CLI):
             disable_gpg_verify=disable_gpg_verify,
             offline=context.CLIARGS.get('offline', False),
             read_requirement_paths=read_req_paths,
+            namespace_signers=namespace_signers,
         )
 
         return 0

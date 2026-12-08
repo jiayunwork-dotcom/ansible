@@ -55,6 +55,7 @@ class CollectionDependencyProviderBase(AbstractProvider):
             with_pre_releases=False,  # type: bool
             upgrade=False,  # type: bool
             include_signatures=True,  # type: bool
+            candidate_filter=None,  # type: t.Callable[[Candidate], bool] | None
     ):  # type: (...) -> None
         r"""Initialize helper attributes.
 
@@ -79,6 +80,11 @@ class CollectionDependencyProviderBase(AbstractProvider):
                                    signatures from the Galaxy APIs and \
                                    include signatures in matching Candidates. \
                                    On by default.
+
+        :param candidate_filter: An optional callable used to exclude \
+                                 Galaxy candidates from matching. Only \
+                                 candidates it returns ``True`` for are \
+                                 offered to the resolver. Off by default.
         """
         self._api_proxy = apis
         self._make_req_from_dict = functools.partial(
@@ -90,6 +96,7 @@ class CollectionDependencyProviderBase(AbstractProvider):
         self._with_pre_releases = with_pre_releases
         self._upgrade = upgrade
         self._include_signatures = include_signatures
+        self._candidate_filter = candidate_filter
 
     def identify(self, requirement_or_candidate):
         # type: (t.Union[Candidate, Requirement]) -> str
@@ -370,9 +377,10 @@ class CollectionDependencyProviderBase(AbstractProvider):
                 if self._include_signatures:
                     for extra_source in extra_signature_sources:
                         signatures.append(get_signature_from_source(extra_source))
-                latest_matches.append(
-                    Candidate(fqcn, version, src_server, 'galaxy', frozenset(signatures))
-                )
+                candidate = Candidate(fqcn, version, src_server, 'galaxy', frozenset(signatures))
+                if self._candidate_filter is not None and not self._candidate_filter(candidate):
+                    continue
+                latest_matches.append(candidate)
 
         latest_matches.sort(
             key=lambda candidate: (

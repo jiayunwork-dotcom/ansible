@@ -29,6 +29,7 @@ def build_collection_dependency_resolver(
         upgrade=False,  # type: bool
         include_signatures=True,  # type: bool
         offline=False,  # type: bool
+        candidate_filter=None,  # type: t.Callable[[Candidate], bool] | None
 ):  # type: (...) -> CollectionDependencyResolver
     """Return a collection dependency resolver.
 
@@ -44,6 +45,7 @@ def build_collection_dependency_resolver(
             with_pre_releases=with_pre_releases,
             upgrade=upgrade,
             include_signatures=include_signatures,
+            candidate_filter=candidate_filter,
         ),
         CollectionDependencyReporter(),
     )

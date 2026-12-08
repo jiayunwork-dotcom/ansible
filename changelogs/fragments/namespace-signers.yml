@@ -1,0 +1,9 @@
+minor_changes:
+  - ansible-galaxy collection install - add the ``--namespace-signers POLICY`` option.
+    ``POLICY`` is a JSON object mapping Galaxy namespaces to non-empty lists of approved
+    40 character uppercase hex primary key fingerprints. When given, every collection
+    installed from a listed namespace, including transitive dependencies, must carry
+    signatures that verify during the same run, and the collections selected for each
+    namespace must share at least one approved fingerprint. The option requires
+    ``--keyring`` and positional Galaxy collection names, and cannot be combined with
+    ``--requirements-file``, ``--no-deps`` or ``--disable-gpg-verify``.

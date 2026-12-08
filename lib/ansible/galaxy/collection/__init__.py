@@ -383,6 +383,50 @@ def verify_local_collection(local_collection, remote_collection, artifacts_manag
 
 def verify_file_signatures(fqcn, manifest_file, detached_signatures, keyring, required_successful_count, ignore_signature_errors):
     # type: (str, str, list[str], str, str, list[str]) -> bool
+    signature_count_requirements = re.match(SIGNATURE_COUNT_RE, required_successful_count).groupdict()
+
+    require_all = signature_count_requirements['all']
+    require_count = signature_count_requirements['count']
+    if require_count is not None:
+        require_count = int(require_count)
+
+    signature_outcomes = []  # type: list[CollectionSignatureError | None]
+    successful = 0
+
+    for signature in detached_signatures:
+        signature = to_text(signature, errors='surrogate_or_strict')
+        try:
+            verify_file_signature(manifest_file, signature, keyring, ignore_signature_errors)
+        except CollectionSignatureError as error:
+            signature_outcomes.append(error)
+        else:
+            signature_outcomes.append(None)
+            successful += 1
+
+            if require_all:
+                continue
+
+            if successful == require_count:
+                break
+
+    return _evaluate_signature_outcomes(
+        fqcn, detached_signatures, signature_outcomes, required_successful_count,
+    )
+
+
+def _evaluate_signature_outcomes(
+        fqcn,  # type: str
+        detached_signatures,  # type: list[str]
+        signature_outcomes,  # type: list[CollectionSignatureError | None]
+        required_successful_count,  # type: str
+        display_failures=True,  # type: bool
+):  # type: (...) -> bool
+    """Decide whether per-signature verification outcomes satisfy the signature count rules.
+
+    ``signature_outcomes`` holds one entry per verified signature: ``None`` when the
+    signature verified successfully or the :class:`CollectionSignatureError` it raised.
+    It may be shorter than ``detached_signatures`` when the evaluation stopped early.
+    """
     successful = 0
     error_messages = []
 
@@ -394,37 +438,31 @@ def verify_file_signatures(fqcn, manifest_file, detached_signatures, keyring, re
     if require_count is not None:
         require_count = int(require_count)
 
-    for signature in detached_signatures:
-        signature = to_text(signature, errors='surrogate_or_strict')
-        try:
-            verify_file_signature(manifest_file, signature, keyring, ignore_signature_errors)
-        except CollectionSignatureError as error:
-            if error.ignore:
-                # Do not include ignored errors in either the failed or successful count
-                continue
-            error_messages.append(error.report(fqcn))
-        else:
+    for outcome in signature_outcomes:
+        if outcome is None:
             successful += 1
-
-            if require_all:
-                continue
-
-            if successful == require_count:
-                break
+        elif outcome.ignore:
+            # Do not include ignored errors in either the failed or successful count
+            continue
+        else:
+            error_messages.append(outcome.report(fqcn))
 
     if strict and not successful:
         verified = False
-        display.display(f"Signature verification failed for '{fqcn}': no successful signatures")
+        failure_message = f"Signature verification failed for '{fqcn}': no successful signatures"
     elif require_all:
         verified = not error_messages
-        if not verified:
-            display.display(f"Signature verification failed for '{fqcn}': some signatures failed")
+        failure_message = f"Signature verification failed for '{fqcn}': some signatures failed"
     else:
-        verified = not detached_signatures or require_count == successful
-        if not verified:
-            display.display(f"Signature verification failed for '{fqcn}': fewer successful signatures than required")
+        # NOTE: ``verify_file_signatures`` stops verifying at the required
+        # NOTE: count, so ``<=`` and ``==`` are equivalent there. The full
+        # NOTE: evaluation used for namespace signer verification relies on
+        # NOTE: ``<=`` to mean "at least the required count".
+        verified = not detached_signatures or require_count <= successful
+        failure_message = f"Signature verification failed for '{fqcn}': fewer successful signatures than required"
 
-    if not verified:
+    if not verified and display_failures:
+        display.display(failure_message)
         for msg in error_messages:
             display.vvvv(msg)
 
@@ -435,7 +473,15 @@ def verify_file_signature(manifest_file, detached_signature, keyring, ignore_sig
     # type: (str, str, str, list[str]) -> None
     """Run the gpg command and parse any errors. Raises CollectionSignatureError on failure."""
     gpg_result, gpg_verification_rc = run_gpg_verify(manifest_file, detached_signature, keyring, display)
+    _check_gpg_verify_result(gpg_result, gpg_verification_rc, ignore_signature_errors)
 
+
+def _check_gpg_verify_result(gpg_result, gpg_verification_rc, ignore_signature_errors):
+    # type: (str, int, list[str]) -> None
+    """Evaluate the result of a single gpg signature verification run.
+
+    Raises CollectionSignatureError on failure.
+    """
     if gpg_result:
         errors = parse_gpg_errors(gpg_result)
         try:
@@ -461,6 +507,357 @@ def verify_file_signature(manifest_file, detached_signature, keyring, ignore_sig
 
     # No errors and rc is 0, verify was successful
     return None
+
+
+NAMESPACE_SIGNER_FINGERPRINT_RE = re.compile(r'[0-9A-F]{40}')
+
+
+# NOTE: imported in ansible.cli.galaxy
+def parse_namespace_signers_policy(raw_policy):
+    # type: (str) -> dict[str, frozenset[str]]
+    """Parse and validate a ``--namespace-signers`` policy.
+
+    The policy is a JSON object whose keys are Galaxy namespaces and whose
+    values are non-empty lists of approved 40 character uppercase hexadecimal
+    primary key fingerprints.
+
+    :raises AnsibleError: if the policy is empty or otherwise invalid.
+    :return: a mapping of namespace to the frozenset of approved fingerprints.
+    """
+    def _object_without_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    try:
+        policy = json.loads(raw_policy, object_pairs_hook=_object_without_duplicate_keys)
+    except ValueError as err:
+        raise AnsibleError(f"Invalid --namespace-signers value: {err}") from err
+
+    if not isinstance(policy, dict):
+        raise AnsibleError(
+            'Invalid --namespace-signers value: expected a JSON object mapping Galaxy '
+            f'namespaces to lists of approved signing key fingerprints, got {type(policy).__name__}.'
+        )
+
+    if not policy:
+        raise AnsibleError('Invalid --namespace-signers value: the policy must contain at least one namespace.')
+
+    validated_policy = {}
+    for namespace, fingerprints in policy.items():
+        if not isinstance(namespace, str) or not namespace:
+            raise AnsibleError(
+                f'Invalid --namespace-signers value: namespaces must be non-empty strings, got {namespace!r}.'
+            )
+        if not isinstance(fingerprints, list) or not fingerprints:
+            raise AnsibleError(
+                f"Invalid --namespace-signers value: the entry for namespace '{namespace}' must be a non-empty "
+                'list of 40 character uppercase hexadecimal primary key fingerprints.'
+            )
+        approved_fingerprints = set()
+        for fingerprint in fingerprints:
+            if not isinstance(fingerprint, str) or NAMESPACE_SIGNER_FINGERPRINT_RE.fullmatch(fingerprint) is None:
+                raise AnsibleError(
+                    f"Invalid --namespace-signers value: {fingerprint!r} is not a valid primary key fingerprint "
+                    f"for namespace '{namespace}'. Fingerprints must be 40 character uppercase hexadecimal strings."
+                )
+            if fingerprint in approved_fingerprints:
+                raise AnsibleError(
+                    f"Invalid --namespace-signers value: duplicate fingerprint '{fingerprint}' "
+                    f"for namespace '{namespace}'."
+                )
+            approved_fingerprints.add(fingerprint)
+        validated_policy[namespace] = frozenset(approved_fingerprints)
+
+    return validated_policy
+
+
+def _get_validsig_primary_fingerprints(gpg_status_output):
+    # type: (str) -> set[str]
+    """Extract primary key fingerprints from the VALIDSIG status lines of a gpg run.
+
+    Only 40 character uppercase hexadecimal primary key fingerprints are
+    returned. Each fingerprint is reported once, no matter how many status
+    lines carry it.
+    """
+    fingerprints = set()
+    for line in gpg_status_output.splitlines():
+        if not line.startswith('[GNUPG:] VALIDSIG '):
+            continue
+        fields = line.split()
+        # VALIDSIG carries the primary key fingerprint as its last field,
+        # after the fingerprint of the signing key itself. Status lines that
+        # do not provide all fields cannot be attributed to a primary key.
+        if len(fields) < 12:
+            continue
+        primary_fingerprint = fields[-1]
+        if NAMESPACE_SIGNER_FINGERPRINT_RE.fullmatch(primary_fingerprint):
+            fingerprints.add(primary_fingerprint)
+    return fingerprints
+
+
+def _extract_manifest_from_artifact(b_artifact_path, b_temp_path):
+    # type: (bytes, bytes) -> str
+    """Extract the MANIFEST.json of a collection artifact into a temp file and return its path."""
+    with tarfile.open(b_artifact_path, mode='r') as collection_tar:
+        with _get_tar_file_member(collection_tar, MANIFEST_FILENAME) as (dummy, tar_obj):
+            manifest_contents = tar_obj.read()
+
+    fd, manifest_file = tempfile.mkstemp(
+        dir=to_text(b_temp_path, errors='surrogate_or_strict'),
+        prefix='manifest-',
+        suffix='-%s' % MANIFEST_FILENAME,
+    )
+    with os.fdopen(fd, 'wb') as manifest_fd:
+        manifest_fd.write(manifest_contents)
+
+    return manifest_file
+
+
+def _candidate_server_key(candidate):  # type: (Candidate) -> str
+    """Return a hashable identifier of the Galaxy server a candidate originates from."""
+    src = candidate.src
+    return src.api_server if isinstance(src, GalaxyAPI) else to_text(src)
+
+
+class NamespaceSignersVerifier:
+    """Verify Galaxy collection candidates against a namespace signers policy.
+
+    The detached signatures of each candidate's MANIFEST.json are verified
+    with GnuPG. A candidate is only eligible when it satisfies the configured
+    signature count rules. The primary key fingerprints of its successfully
+    verified signatures form the candidate's set of signing subjects, which
+    the per-namespace policy is enforced against.
+
+    GnuPG is invoked at most once per server, collection, version and
+    signature within a command run.
+    """
+
+    def __init__(
+            self,
+            namespace_signers,  # type: dict[str, frozenset[str]]
+            galaxy_apis,  # type: t.Iterable[GalaxyAPI]
+            artifacts_manager,  # type: ConcreteArtifactsManager
+            offline=False,  # type: bool
+    ):
+        # type: (...) -> None
+        self._namespace_signers = namespace_signers
+        self._artifacts_manager = artifacts_manager
+        self._api_proxy = MultiGalaxyAPIProxy(galaxy_apis, artifacts_manager, offline=offline)
+        self._candidate_cache = {}  # type: dict[tuple[str, str, str], tuple[bool, frozenset[str]]]
+        self._gpg_verify_cache = {}  # type: dict[tuple[str, str, str, str], tuple[str, int]]
+
+    def is_verified(self, candidate):
+        # type: (Candidate) -> bool
+        """Whether the signatures of the candidate's MANIFEST.json were verified in this run."""
+        cache_key = (_candidate_server_key(candidate), candidate.fqcn, candidate.ver)
+        result = self._candidate_cache.get(cache_key)
+        return result is not None and result[0]
+
+    def get_candidate_subjects(self, candidate):
+        # type: (Candidate) -> tuple[bool, frozenset[str]]
+        """Return whether the candidate satisfies the signature rules and its signing subjects."""
+        cache_key = (_candidate_server_key(candidate), candidate.fqcn, candidate.ver)
+        try:
+            return self._candidate_cache[cache_key]
+        except KeyError:
+            result = self._candidate_cache[cache_key] = self._verify_candidate(candidate)
+            return result
+
+    def _verify_candidate(self, candidate):
+        # type: (Candidate) -> tuple[bool, frozenset[str]]
+        artifacts_manager = self._artifacts_manager
+
+        # Populate the download URL, checksum and token of the candidate so
+        # that its artifact can be retrieved from the Galaxy server.
+        self._api_proxy.get_collection_version_metadata(candidate)
+
+        candidate = candidate.with_signatures_repopulated()
+        detached_signatures = [
+            to_text(signature, errors='surrogate_or_strict')
+            for signature in candidate.signatures
+        ]
+
+        b_artifact_path = artifacts_manager.get_galaxy_artifact_path(candidate)
+        manifest_file = _extract_manifest_from_artifact(
+            b_artifact_path, artifacts_manager._b_working_directory,
+        )
+
+        signature_outcomes = []  # type: list[CollectionSignatureError | None]
+        subjects = set()  # type: set[str]
+        for signature in detached_signatures:
+            gpg_result, gpg_rc = self._run_gpg_verify(candidate, manifest_file, signature)
+            try:
+                _check_gpg_verify_result(gpg_result, gpg_rc, artifacts_manager.ignore_signature_errors)
+            except CollectionSignatureError as error:
+                signature_outcomes.append(error)
+            else:
+                signature_outcomes.append(None)
+                subjects.update(_get_validsig_primary_fingerprints(gpg_result))
+
+        verified = _evaluate_signature_outcomes(
+            candidate.fqcn,
+            detached_signatures,
+            signature_outcomes,
+            artifacts_manager.required_successful_signature_count,
+            display_failures=False,
+        )
+        if not verified:
+            display.vvvv(
+                f"Collection {candidate.fqcn}:{candidate.ver} from {_candidate_server_key(candidate)} "
+                "does not satisfy the signature count requirements."
+            )
+
+        return verified, frozenset(subjects)
+
+    def _run_gpg_verify(self, candidate, manifest_file, signature):
+        # type: (Candidate, str, str) -> tuple[str, int]
+        cache_key = (_candidate_server_key(candidate), candidate.fqcn, candidate.ver, signature)
+        try:
+            return self._gpg_verify_cache[cache_key]
+        except KeyError:
+            result = self._gpg_verify_cache[cache_key] = run_gpg_verify(
+                manifest_file, signature, self._artifacts_manager.keyring, display,
+            )
+            return result
+
+
+def _resolve_with_namespace_signers(
+        requested_requirements,  # type: t.Iterable[Requirement]
+        galaxy_apis,  # type: t.Iterable[GalaxyAPI]
+        concrete_artifacts_manager,  # type: ConcreteArtifactsManager
+        allow_pre_release,  # type: bool
+        upgrade,  # type: bool
+        offline,  # type: bool
+        namespace_signers,  # type: dict[str, frozenset[str]]
+):  # type: (...) -> tuple[dict[str, Candidate], NamespaceSignersVerifier]
+    """Return a resolved dependency map that satisfies the namespace signers policy.
+
+    Every selected candidate is verified with GnuPG during the resolution and
+    the collections selected for each namespace must share at least one of the
+    primary key fingerprints approved for that namespace in the policy.
+    Namespaces missing from the policy have no eligible signing subjects.
+
+    :raises AnsibleError: if no dependency combination satisfies the policy.
+    :return: the dependency map and the verifier that verified its candidates.
+    """
+    verifier = NamespaceSignersVerifier(
+        namespace_signers, galaxy_apis, concrete_artifacts_manager, offline=offline,
+    )
+
+    # Candidates that can never be part of a valid solution, either because
+    # their signatures do not satisfy the signature count rules or because
+    # none of their signing subjects is approved for their namespace. Tracked
+    # per server since every server copy is verified independently.
+    excluded_candidates = set()  # type: set[tuple[str, str, str]]
+
+    # The fingerprints currently enforced per namespace while searching for a
+    # combination that satisfies the policy. Each namespace is enforced
+    # independently and existing installations are never consulted.
+    enforced_signers = {}  # type: dict[str, str]
+
+    def is_admissible_candidate(candidate):  # type: (Candidate) -> bool
+        approved_fingerprints = namespace_signers.get(candidate.namespace)
+        if approved_fingerprints is None:
+            # Namespaces missing from the policy have no eligible subjects.
+            return False
+
+        candidate_key = (_candidate_server_key(candidate), candidate.fqcn, candidate.ver)
+        if candidate_key in excluded_candidates:
+            return False
+
+        verified, subjects = verifier.get_candidate_subjects(candidate)
+        if not verified:
+            excluded_candidates.add(candidate_key)
+            return False
+
+        enforced_fingerprint = enforced_signers.get(candidate.namespace)
+        if enforced_fingerprint is not None:
+            return enforced_fingerprint in subjects
+
+        if subjects.isdisjoint(approved_fingerprints):
+            excluded_candidates.add(candidate_key)
+            return False
+        return True
+
+    def resolve():  # type: () -> dict[str, Candidate]
+        return _resolve_depenency_map(
+            requested_requirements,
+            galaxy_apis=galaxy_apis,
+            preferred_candidates=None,
+            concrete_artifacts_manager=concrete_artifacts_manager,
+            no_deps=False,
+            allow_pre_release=allow_pre_release,
+            upgrade=upgrade,
+            include_signatures=True,
+            offline=offline,
+            candidate_filter=is_admissible_candidate,
+        )
+
+    def get_failing_namespaces(dependency_map):  # type: (dict[str, Candidate]) -> list[str]
+        subjects_by_namespace = {}  # type: dict[str, set[str]]
+        for candidate in dependency_map.values():
+            if candidate.is_virtual:
+                continue
+            dummy, subjects = verifier.get_candidate_subjects(candidate)
+            if candidate.namespace in subjects_by_namespace:
+                subjects_by_namespace[candidate.namespace] &= subjects
+            else:
+                subjects_by_namespace[candidate.namespace] = set(subjects)
+        return [
+            namespace
+            for namespace, subjects in subjects_by_namespace.items()
+            if subjects.isdisjoint(namespace_signers.get(namespace, ()))
+        ]
+
+    last_resolution_error = []  # type: list[AnsibleError]
+
+    def search():  # type: () -> dict[str, Candidate] | None
+        try:
+            dependency_map = resolve()
+        except AnsibleError as err:
+            if not err.message.startswith('Failed to resolve'):
+                raise
+            last_resolution_error.append(err)
+            return None
+
+        failing_namespaces = get_failing_namespaces(dependency_map)
+        if not failing_namespaces:
+            return dependency_map
+
+        try:
+            namespace = next(
+                namespace for namespace in failing_namespaces
+                if namespace not in enforced_signers
+            )
+        except StopIteration:
+            return None
+
+        for fingerprint in sorted(namespace_signers[namespace]):
+            enforced_signers[namespace] = fingerprint
+            resolved_map = search()
+            if resolved_map is not None:
+                return resolved_map
+            del enforced_signers[namespace]
+
+        return None
+
+    dependency_map = search()
+    if dependency_map is None:
+        error = AnsibleError(
+            'Failed to find a collection dependency combination that satisfies the '
+            '--namespace-signers policy. The collections selected for each namespace '
+            'must share at least one primary key fingerprint approved for that '
+            'namespace, and namespaces missing from the policy have no eligible '
+            'signing subjects.'
+        )
+        if last_resolution_error:
+            raise error from last_resolution_error[-1]
+        raise error
+    return dependency_map, verifier
 
 
 def build_collection(u_collection_path, u_output_path, force):
@@ -664,6 +1061,7 @@ def install_collections(
         disable_gpg_verify,  # type: bool
         offline,  # type: bool
         read_requirement_paths,  # type: set[str]
+        namespace_signers=None,  # type: dict[str, frozenset[str]] | None
 ):  # type: (...) -> None
     """Install Ansible collections to the path specified.
 
@@ -675,6 +1073,12 @@ def install_collections(
     :param no_deps: Ignore any collection dependencies and only install the base requirements.
     :param force: Re-install a collection if it has already been installed.
     :param force_deps: Re-install a collection as well as its dependencies if they have already been installed.
+    :param namespace_signers: An optional mapping of Galaxy namespaces to approved
+        primary key fingerprints. When given, only Galaxy collections whose
+        MANIFEST.json signatures verify during this run are installed and the
+        collections selected for each namespace must share at least one approved
+        fingerprint. Already installed collections cannot substitute for this
+        verification.
     """
     existing_collections = {
         Requirement(coll.fqcn, coll.ver, coll.src, coll.type, None)
@@ -699,13 +1103,17 @@ def install_collections(
     requested_requirements_names = {req.fqcn for req in unsatisfied_requirements}
 
     # NOTE: Don't attempt to reevaluate already installed deps
-    # NOTE: unless `--force` or `--force-with-deps` is passed
-    unsatisfied_requirements -= set() if force or force_deps else {
-        req
-        for req in unsatisfied_requirements
-        for exs in existing_collections
-        if req.fqcn == exs.fqcn and meets_requirements(exs.ver, req.ver)
-    }
+    # NOTE: unless `--force` or `--force-with-deps` is passed.
+    # NOTE: With a namespace signers policy, already installed collections
+    # NOTE: cannot substitute for the signature verification of this run, so
+    # NOTE: every requested requirement is resolved and verified from Galaxy.
+    if namespace_signers is None:
+        unsatisfied_requirements -= set() if force or force_deps else {
+            req
+            for req in unsatisfied_requirements
+            for exs in existing_collections
+            if req.fqcn == exs.fqcn and meets_requirements(exs.ver, req.ver)
+        }
 
     if not unsatisfied_requirements and not upgrade:
         display.display(
@@ -727,23 +1135,42 @@ def install_collections(
         else existing_non_requested_collections if force
         else existing_collections
     )
-    preferred_collections = {
-        # NOTE: No need to include signatures if the collection is already installed
-        Candidate(coll.fqcn, coll.ver, coll.src, coll.type, None)
-        for coll in preferred_requirements
-    }
+    preferred_collections = (
+        # NOTE: Already installed collections are not eligible when a
+        # NOTE: namespace signers policy is enforced. Every collection in the
+        # NOTE: resolved map must be verified during this run.
+        set()
+        if namespace_signers is not None
+        else {
+            # NOTE: No need to include signatures if the collection is already installed
+            Candidate(coll.fqcn, coll.ver, coll.src, coll.type, None)
+            for coll in preferred_requirements
+        }
+    )
+    verifier = None
     with _display_progress("Process install dependency map"):
-        dependency_map = _resolve_depenency_map(
-            collections,
-            galaxy_apis=apis,
-            preferred_candidates=preferred_collections,
-            concrete_artifacts_manager=artifacts_manager,
-            no_deps=no_deps,
-            allow_pre_release=allow_pre_release,
-            upgrade=upgrade,
-            include_signatures=not disable_gpg_verify,
-            offline=offline,
-        )
+        if namespace_signers is None:
+            dependency_map = _resolve_depenency_map(
+                collections,
+                galaxy_apis=apis,
+                preferred_candidates=preferred_collections,
+                concrete_artifacts_manager=artifacts_manager,
+                no_deps=no_deps,
+                allow_pre_release=allow_pre_release,
+                upgrade=upgrade,
+                include_signatures=not disable_gpg_verify,
+                offline=offline,
+            )
+        else:
+            dependency_map, verifier = _resolve_with_namespace_signers(
+                collections,
+                galaxy_apis=apis,
+                concrete_artifacts_manager=artifacts_manager,
+                allow_pre_release=allow_pre_release,
+                upgrade=upgrade,
+                offline=offline,
+                namespace_signers=namespace_signers,
+            )
 
     keyring_exists = artifacts_manager.keyring is not None
     with _display_progress("Starting collection install process"):
@@ -777,7 +1204,15 @@ def install_collections(
                 concrete_coll_pin = concrete_coll_pin.with_signatures_repopulated()
 
             try:
-                install(concrete_coll_pin, output_path, artifacts_manager)
+                install(
+                    concrete_coll_pin, output_path, artifacts_manager,
+                    # The candidate's MANIFEST.json signatures were already
+                    # verified against the namespace signers policy during
+                    # this run, so GnuPG must not be invoked for them again.
+                    skip_signature_verification=(
+                        verifier is not None and verifier.is_verified(concrete_coll_pin)
+                    ),
+                )
             except AnsibleError as err:
                 if ignore_errors:
                     display.warning(
@@ -1494,13 +1929,16 @@ def find_existing_collections(path_filter, artifacts_manager, namespace_filter=N
         yield req
 
 
-def install(collection, path, artifacts_manager):  # FIXME: mv to dataclasses?
-    # type: (Candidate, str, ConcreteArtifactsManager) -> None
+def install(collection, path, artifacts_manager, skip_signature_verification=False):  # FIXME: mv to dataclasses?
+    # type: (Candidate, str, ConcreteArtifactsManager, bool) -> None
     """Install a collection under a given path.
 
     :param collection: Collection to be installed.
     :param path: Collection dirs layout path.
     :param artifacts_manager: Artifacts manager.
+    :param skip_signature_verification: Skip the GnuPG verification of the
+        collection MANIFEST.json. Only used when the signatures of this exact
+        artifact were already verified earlier in the same run.
     """
     b_artifact_path = artifacts_manager.get_artifact_path_from_unknown(collection)
 
@@ -1525,6 +1963,7 @@ def install(collection, path, artifacts_manager):  # FIXME: mv to dataclasses?
             artifacts_manager.keyring,
             artifacts_manager.required_successful_signature_count,
             artifacts_manager.ignore_signature_errors,
+            skip_signature_verification=skip_signature_verification,
         )
         remove_source_metadata(collection, b_collection_path)
         if (collection.is_online_index_pointer and isinstance(collection.src, GalaxyAPI)):
@@ -1589,7 +2028,10 @@ def verify_artifact_manifest(manifest_file, signatures, keyring, required_signat
     display.vvvv(f"GnuPG signature verification succeeded for {collection_name}")
 
 
-def install_artifact(b_coll_targz_path, b_collection_path, b_temp_path, signatures, keyring, required_signature_count, ignore_signature_errors):
+def install_artifact(
+        b_coll_targz_path, b_collection_path, b_temp_path, signatures, keyring,
+        required_signature_count, ignore_signature_errors, skip_signature_verification=False,
+):
     """Install a collection from tarball under a given path.
 
     :param b_coll_targz_path: Collection tarball to be installed.
@@ -1599,13 +2041,15 @@ def install_artifact(b_coll_targz_path, b_collection_path, b_temp_path, signatur
     :param keyring: The keyring used during GPG verification
     :param required_signature_count: The number of signatures that must successfully verify the collection
     :param ignore_signature_errors: GPG errors to ignore during signature verification
+    :param skip_signature_verification: Skip the GPG verification of the MANIFEST.json,
+        for when its signatures were already verified earlier in the same run
     """
     try:
         with tarfile.open(b_coll_targz_path, mode='r') as collection_tar:
             # Verify the signature on the MANIFEST.json before extracting anything else
             _extract_tar_file(collection_tar, MANIFEST_FILENAME, b_collection_path, b_temp_path)
 
-            if keyring is not None:
+            if keyring is not None and not skip_signature_verification:
                 manifest_file = os.path.join(to_text(b_collection_path, errors='surrogate_or_strict'), MANIFEST_FILENAME)
                 verify_artifact_manifest(manifest_file, signatures, keyring, required_signature_count, ignore_signature_errors)
 
@@ -1817,6 +2261,7 @@ def _resolve_depenency_map(
         upgrade,  # type: bool
         include_signatures,  # type: bool
         offline,  # type: bool
+        candidate_filter=None,  # type: t.Callable[[Candidate], bool] | None
 ):  # type: (...) -> dict[str, Candidate]
     """Return the resolved dependency map."""
     if not HAS_RESOLVELIB:
@@ -1858,6 +2303,7 @@ def _resolve_depenency_map(
         upgrade=upgrade,
         include_signatures=include_signatures,
         offline=offline,
+        candidate_filter=candidate_filter,
     )
     try:
         return collection_dep_resolver.resolve(
